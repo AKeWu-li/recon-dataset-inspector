@@ -9,6 +9,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from mcp.server.fastmcp import FastMCP
 
+from backend.config import is_trusted_internal_mcp_enabled
 from backend.tools.job_tools import get_job_status_tool
 from backend.tools.agent_tools import (
     diagnose_job_tool,
@@ -92,6 +93,12 @@ def run_agent_graph_debug(
 
 
 def main():
+    if not is_trusted_internal_mcp_enabled():
+        raise RuntimeError(
+            "MCP Server is disabled. Set ENABLE_TRUSTED_INTERNAL_MCP=true "
+            "only in trusted internal environments."
+        )
+
     mcp.run()
 
 

@@ -19,6 +19,7 @@ if config.config_file_name is not None:
 # from myapp import mymodel
 # target_metadata = mymodel.Base.metadata
 from pathlib import Path
+import os
 import sys
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +28,10 @@ sys.path.append(str(PROJECT_ROOT))
 from backend.database import Base, DATABASE_URL
 import backend.models
 
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+config.set_main_option(
+    "sqlalchemy.url",
+    os.getenv("ALEMBIC_DATABASE_URL", os.getenv("DATABASE_URL", DATABASE_URL))
+)
 
 target_metadata = Base.metadata
 

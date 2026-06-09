@@ -1,9 +1,6 @@
 from fastapi import FastAPI
 
-from backend.database import Base, engine
 from backend.routers import jobs, agent, auth
-
-Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
     title="Recon Dataset Inspector Backend",

@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from datetime import datetime
 
 from backend.database import get_db
-from backend.models import Job, AgentConversation
+from backend.models import AgentConversation, User
 from backend.schemas import (
     AgentDiagnoseRequest,
     AgentDiagnoseResponse,
@@ -16,30 +16,27 @@ from backend.schemas import (
     AgentGraphDebugResponse
 )
 from backend.services.diagnosis_service import diagnose_job
-from backend.services.diagnosis_service import diagnose_job
 from backend.services.llm_service import get_llm_status
 from backend.services.context_service import get_context_preview
 from backend.services.retrieval_service import search_job_reports
 from backend.services.agent_graph import run_agent_graph
+from backend.services.job_access import get_owned_job_or_404
 from backend.security import get_current_user
 
 
 router = APIRouter(
     prefix="/api/v1/agent",
     tags=["agent"],
-    dependencies=[Depends(get_current_user)]
 )
 
 
 @router.post("/diagnose", response_model=AgentDiagnoseResponse)
 def diagnose_reconstruction_job(
     request: AgentDiagnoseRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == request.job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, request.job_id, current_user)
 
     result = diagnose_job(job)
 
@@ -48,12 +45,10 @@ def diagnose_reconstruction_job(
 @router.post("/chat", response_model=AgentChatResponse)
 def chat_with_reconstruction_agent(
     request: AgentChatRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == request.job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, request.job_id, current_user)
 
     graph_result = run_agent_graph(
         job=job,
@@ -98,12 +93,10 @@ def chat_with_reconstruction_agent(
 )
 def list_job_conversations(
     job_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    get_owned_job_or_404(db, job_id, current_user)
 
     conversations = (
         db.query(AgentConversation)
@@ -115,18 +108,18 @@ def list_job_conversations(
     return conversations
 
 @router.get("/llm-status", response_model=LLMStatusResponse)
-def check_llm_status():
+def check_llm_status(
+    _current_user: User = Depends(get_current_user),
+):
     return get_llm_status()
 
 @router.get("/jobs/{job_id}/context-preview",response_model=AgentContextPreviewResponse)
 def preview_agent_context(
     job_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     files = get_context_preview(job)
 
@@ -143,12 +136,10 @@ def preview_report_retrieval(
     job_id: int,
     question: str,
     top_k: int = 5,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     sections = search_job_reports(
         job=job,
@@ -165,12 +156,10 @@ def preview_report_retrieval(
 @router.post("/graph-debug", response_model=AgentGraphDebugResponse)
 def debug_agent_graph(
     request: AgentChatRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == request.job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, request.job_id, current_user)
 
     graph_result = run_agent_graph(
         job=job,

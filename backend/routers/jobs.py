@@ -1,13 +1,19 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Header
 from fastapi.responses import FileResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from datetime import datetime
 from pathlib import Path
 
 from backend.database import get_db
-from backend.models import Job
+from backend.models import Job, User
 from backend.utils.path_utils import resolve_project_path, ensure_path_inside
 from backend.services.pipeline_service import run_pipeline_job, run_after_colmap_job
+from backend.services.job_identity import (
+    build_fingerprint_payload,
+    compute_input_fingerprint,
+)
+from backend.services.job_access import get_owned_job_or_404
 from backend.schemas import (
     JobCreate,
     JobResponse,
@@ -15,7 +21,7 @@ from backend.schemas import (
     JobLogResponse,
     JobReportResponse
 )
-from backend.config import TASK_QUEUE_MODE
+from backend.config import PIPELINE_VERSION, RECOVERY_BATCH_SIZE, TASK_QUEUE_MODE
 from backend.tasks import run_pipeline_task, run_after_colmap_task
 from backend.security import get_current_user
 
@@ -24,16 +30,92 @@ from backend.security import get_current_user
 router = APIRouter(
     prefix="/api/v1/jobs",
     tags=["jobs"],
-    dependencies=[Depends(get_current_user)]
 )
+
+
+def build_job_identity(job_create: JobCreate):
+    payload = build_fingerprint_payload(
+        input_path=job_create.input_path,
+        output_path=job_create.output_path,
+        blur_threshold=job_create.blur_threshold,
+        batch_size=RECOVERY_BATCH_SIZE,
+        pipeline_version=PIPELINE_VERSION,
+    )
+
+    return payload, compute_input_fingerprint(payload)
+
+
+def find_existing_idempotent_job(
+    db: Session,
+    current_user: User,
+    idempotency_key: str,
+):
+    return (
+        db.query(Job)
+        .filter(
+            Job.user_id == current_user.id,
+            Job.idempotency_key == idempotency_key,
+        )
+        .first()
+    )
+
+
+def raise_if_output_path_conflicts(
+    db: Session,
+    normalized_output_path: str,
+):
+    existing_job = (
+        db.query(Job)
+        .filter(Job.normalized_output_path == normalized_output_path)
+        .first()
+    )
+
+    if existing_job is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Output path is already used by another job.",
+        )
 
 
 @router.post("/", response_model=JobResponse)
 def create_job(
     job_create: JobCreate,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    if job_create.auto_run and not idempotency_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key header is required when auto_run=true.",
+        )
+
+    fingerprint_payload, input_fingerprint = build_job_identity(job_create)
+    normalized_input_path = fingerprint_payload["normalized_input_path"]
+    normalized_output_path = fingerprint_payload["normalized_output_path"]
+
+    if idempotency_key:
+        existing_job = find_existing_idempotent_job(
+            db=db,
+            current_user=current_user,
+            idempotency_key=idempotency_key,
+        )
+
+        if existing_job is not None:
+            if existing_job.input_fingerprint != input_fingerprint:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency-Key was reused with a different request.",
+                )
+
+            return existing_job
+
+    raise_if_output_path_conflicts(
+        db=db,
+        normalized_output_path=normalized_output_path,
+    )
+
     if job_create.auto_run:
         if TASK_QUEUE_MODE == "celery":
             status = "queued"
@@ -45,17 +127,53 @@ def create_job(
         status, message = infer_job_status_from_output(job_create.output_path)
 
     job = Job(
+        user_id=current_user.id,
         input_path=job_create.input_path,
         output_path=job_create.output_path,
         blur_threshold=job_create.blur_threshold,
+        idempotency_key=idempotency_key,
+        input_fingerprint=input_fingerprint,
+        normalized_input_path=normalized_input_path,
+        normalized_output_path=normalized_output_path,
+        pipeline_version=PIPELINE_VERSION,
+        batch_size=RECOVERY_BATCH_SIZE,
         status=status,
         message=message,
+        current_step=status,
+        total_batches=0,
+        completed_batches=0,
+        attempt_count=0,
         created_at=datetime.now(),
         updated_at=datetime.now()
     )
 
     db.add(job)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+        if idempotency_key:
+            existing_job = find_existing_idempotent_job(
+                db=db,
+                current_user=current_user,
+                idempotency_key=idempotency_key,
+            )
+
+            if existing_job is not None:
+                if existing_job.input_fingerprint != input_fingerprint:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Idempotency-Key was reused with a different request.",
+                    )
+
+                return existing_job
+
+        raise HTTPException(
+            status_code=409,
+            detail="Job conflicts with an existing idempotency key or output path.",
+        )
+
     db.refresh(job)
 
     if job_create.auto_run:
@@ -99,26 +217,34 @@ def create_job(
 
 
 @router.get("/", response_model=list[JobResponse])
-def list_jobs(db: Session = Depends(get_db)):
-    jobs = db.query(Job).order_by(Job.id.desc()).all()
+def list_jobs(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    jobs = (
+        db.query(Job)
+        .filter(Job.user_id == current_user.id)
+        .order_by(Job.id.desc())
+        .all()
+    )
     return jobs
 
 
 @router.get("/{job_id}", response_model=JobResponse)
-def get_job(job_id: int, db: Session = Depends(get_db)):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    return job
+def get_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return get_owned_job_or_404(db, job_id, current_user)
 
 @router.get("/{job_id}/outputs", response_model=JobOutputsResponse)
-def get_job_outputs(job_id: int, db: Session = Depends(get_db)):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+def get_job_outputs(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     output_path = Path(job.output_path)
 
@@ -149,11 +275,12 @@ def get_job_outputs(job_id: int, db: Session = Depends(get_db)):
     }
 
 @router.get("/{job_id}/log", response_model=JobLogResponse)
-def get_job_log(job_id: int, db: Session = Depends(get_db)):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+def get_job_log(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     output_path = Path(job.output_path)
     log_path = output_path / "backend_job.log"
@@ -176,11 +303,12 @@ def get_job_log(job_id: int, db: Session = Depends(get_db)):
     }
 
 @router.get("/{job_id}/report", response_model=JobReportResponse)
-def get_job_report(job_id: int, db: Session = Depends(get_db)):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+def get_job_report(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     output_path = Path(job.output_path)
 
@@ -227,12 +355,10 @@ def get_job_report(job_id: int, db: Session = Depends(get_db)):
 def run_after_colmap(
     job_id: int,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     output_path = Path(job.output_path)
 
@@ -253,9 +379,11 @@ def run_after_colmap(
 
     if TASK_QUEUE_MODE == "celery":
         job.status = "after_colmap_queued"
+        job.current_step = "after_colmap_queued"
         job.message = "After-COLMAP post-processing queued, waiting for Celery worker."
     else:
         job.status = "after_colmap_pending"
+        job.current_step = "after_colmap_pending"
         job.message = "After-COLMAP post-processing task created, waiting to run with BackgroundTasks."
 
     job.updated_at = datetime.now()
@@ -279,6 +407,7 @@ def run_after_colmap(
 
         except Exception as e:
             job.status = "after_colmap_queue_failed"
+            job.current_step = "after_colmap_queue_failed"
             job.message = f"Failed to enqueue After-COLMAP task: {e}"
             job.updated_at = datetime.now()
             db.commit()
@@ -301,12 +430,10 @@ def run_after_colmap(
 def download_job_file(
     job_id: int,
     file_path: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    job = db.query(Job).filter(Job.id == job_id).first()
-
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_owned_job_or_404(db, job_id, current_user)
 
     output_path = resolve_project_path(job.output_path)
     target_path = (output_path / file_path).resolve()

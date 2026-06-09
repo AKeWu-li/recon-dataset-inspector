@@ -1,5 +1,53 @@
 # Recon Dataset Inspector Backend
 
+## Recoverable Workflow Stage 1 Notes
+
+For a first local development startup, initialize the schema explicitly before
+starting FastAPI:
+
+```powershell
+alembic upgrade head
+uvicorn backend.main:app --reload
+```
+
+`backend.main` does not create tables at import time. Production and normal
+imports must rely on Alembic-managed schema initialization.
+
+Before upgrading a real `recon_jobs.db`, make a backup, run the migration
+manually, verify row counts, then optionally backfill legacy Job ownership:
+
+```powershell
+Copy-Item `
+  -LiteralPath ".\recon_jobs.db" `
+  -Destination ".\recon_jobs.backup.before_recovery_stage1.db"
+
+alembic upgrade head
+```
+
+Legacy jobs with `user_id IS NULL` are hidden from ordinary HTTP APIs. If the
+database has exactly one intended owner, an operator may bind old jobs after
+backup and migration:
+
+```powershell
+sqlite3 .\recon_jobs.db `
+  "UPDATE jobs SET user_id = (SELECT id FROM users LIMIT 1) WHERE user_id IS NULL;"
+```
+
+The MCP server is disabled by default:
+
+```powershell
+$env:ENABLE_TRUSTED_INTERNAL_MCP = "false"
+```
+
+Set `ENABLE_TRUSTED_INTERNAL_MCP=true` only for trusted internal, local, or
+protected-network use. Stage 1 MCP has no ordinary user-level identity mapping
+and must not be publicly exposed.
+
+Production recovery from a bad migration should use the pre-upgrade database
+backup. The Stage 1 downgrade path is a development smoke-test tool that only
+removes Stage 1 additions; it is not a promised exact restoration of historical
+schema state.
+
 面向三维重建任务的数据处理、任务管理与智能诊断后端系统。
 
 本项目最初用于三维重建图像数据集质量检查，后续扩展为一个基于 **FastAPI** 的后端系统。系统支持通过 REST API 管理三维重建数据处理任务，自动执行图像质量检测、数据清洗、COLMAP 结果解析、3D Gaussian Splatting scene 导出，并结合 **Report Retrieval + LangGraph + LLM Agent + MCP Server** 对重建结果进行智能诊断和工具化访问。

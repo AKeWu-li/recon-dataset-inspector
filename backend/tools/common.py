@@ -3,6 +3,7 @@ from typing import Optional, Tuple, Dict, Any
 
 from sqlalchemy.orm import Session
 
+from backend.config import is_trusted_internal_mcp_enabled
 from backend.database import SessionLocal
 from backend.models import Job
 
@@ -21,12 +22,25 @@ def get_job_or_error(
     db: Session,
     job_id: int
 ) -> Tuple[Optional[Job], Optional[Dict[str, Any]]]:
+    if not is_trusted_internal_mcp_enabled():
+        return None, {
+            "error": "Trusted internal MCP is disabled.",
+            "detail": "Set ENABLE_TRUSTED_INTERNAL_MCP=true only for trusted internal use.",
+            "job_id": job_id,
+        }
+
     job = db.query(Job).filter(Job.id == job_id).first()
 
     if job is None:
         return None, {
             "error": "Job not found",
             "job_id": job_id
+        }
+
+    if job.user_id is None:
+        return None, {
+            "error": "Legacy unowned jobs are not available through MCP.",
+            "job_id": job_id,
         }
 
     return job, None

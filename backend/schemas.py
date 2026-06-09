@@ -11,6 +11,7 @@ class JobCreate(BaseModel):
 
 
 class JobResponse(BaseModel):
+    job_id: int
     id: int
     input_path: str
     output_path: str
@@ -18,6 +19,13 @@ class JobResponse(BaseModel):
     status: str
     message: Optional[str]
     celery_task_id: Optional[str]
+    current_step: Optional[str] = None
+    total_batches: int = 0
+    completed_batches: int = 0
+    attempt_count: int = 0
+    last_error: Optional[str] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
